@@ -2,7 +2,9 @@ name: Admin — Data repair (one-shot)
 
 # Controlled execution of the two production data repairs that cannot run from
 # an agent workstation: the DSN is injected by GitHub from a secret and never
-# printed. PREVIEW is the default; writing requires an explicit `apply=true`.
+# printed. The existing `production` environment must retain required reviewers;
+# add `SUPABASE_PROD_REPAIR_DB_URL` as an environment-scoped secret.
+# PREVIEW is the default; writes require main, approval, `apply=true`, and `APPLY`.
 
 on:
   workflow_dispatch:
@@ -25,15 +27,27 @@ on:
         required: true
         type: boolean
         default: false
+      confirm_apply:
+        description: "Type APPLY to authorize a production write after environment approval"
+        required: false
+        type: string
+        default: ""
 
 permissions:
   contents: read
 
+concurrency:
+  group: production-data-repair
+  cancel-in-progress: false
+
 jobs:
   repair:
     name: Data repair (${{ inputs.action }})
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    environment:
+      name: production
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
@@ -46,12 +60,17 @@ jobs:
       - name: Preview or apply eval_runs backfill
         if: inputs.action != 'remove-corrected'
         env:
-          PG_DSN: ${{ secrets.SUPABASE_DB_URL }}
+          PG_DSN: ${{ secrets.SUPABASE_PROD_REPAIR_DB_URL }}
           ACTION: ${{ inputs.action }}
           APPLY: ${{ inputs.apply }}
+          CONFIRM_APPLY: ${{ inputs.confirm_apply }}
         run: |
           set -euo pipefail
           if [ "$ACTION" = "backfill" ] && [ "$APPLY" = "true" ]; then
+            if [ "$CONFIRM_APPLY" != "APPLY" ]; then
+              echo "::error::confirm_apply must be exactly APPLY for a production write"
+              exit 1
+            fi
             pnpm tsx scripts/backfill-eval-runs.mts --apply
           else
             pnpm tsx scripts/backfill-eval-runs.mts
@@ -60,9 +79,10 @@ jobs:
       - name: Preview or remove accidental corrected sample
         if: inputs.action == 'remove-corrected'
         env:
-          PG_DSN: ${{ secrets.SUPABASE_DB_URL }}
+          PG_DSN: ${{ secrets.SUPABASE_PROD_REPAIR_DB_URL }}
           ITEM_ID: ${{ inputs.item_id }}
           APPLY: ${{ inputs.apply }}
+          CONFIRM_APPLY: ${{ inputs.confirm_apply }}
         run: |
           set -euo pipefail
           if [ -z "${ITEM_ID:-}" ]; then
@@ -70,6 +90,10 @@ jobs:
             exit 1
           fi
           if [ "$APPLY" = "true" ]; then
+            if [ "$CONFIRM_APPLY" != "APPLY" ]; then
+              echo "::error::confirm_apply must be exactly APPLY for a production write"
+              exit 1
+            fi
             pnpm tsx scripts/remove-corrected-sample.mts --id="$ITEM_ID" --apply
           else
             pnpm tsx scripts/remove-corrected-sample.mts --id="$ITEM_ID"
