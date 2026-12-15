@@ -10,9 +10,10 @@
  *   PG_DSN=... pnpm tsx scripts/backfill-eval-runs.mts --apply     # WRITE
  *   ... --cutoff=2026-09-18T00:00:00Z
  *
- * PREVIEW performs SELECTs only. APPLY runs in one transaction and only updates
- * rows still in `running`, so re-running is a no-op. No DSN, token or Secret is
- * printed. `totals` is deliberately left untouched to avoid rewriting history.
+ * PREVIEW performs SELECTs only. APPLY runs in one transaction, verifies that
+ * the pre-change backup covers every target row, and updates only rows that
+ * still match the preview. No DSN or token is printed. `totals` is deliberately
+ * left untouched to avoid rewriting history.
  *
  * BACK UP FIRST (outside this script, in the target database):
  *   create table eval_runs_backfill_20261105 as select * from eval_runs;
@@ -75,14 +76,42 @@ try {
   if (!apply) {
     console.log("PREVIEW only — no rows written. Re-run with --apply to commit.");
   } else {
-    console.log("APPLY: verify the backup table exists before this transaction commits.");
     const updated = await sql.begin(async (tx) => {
+      if (rows.length === 0) return 0;
+
+      const backup = await tx`
+        select to_regclass('public.eval_runs_backfill_20261105') as table_name
+      `;
+      if (!backup[0]?.table_name) {
+        throw new Error("required pre-change backup public.eval_runs_backfill_20261105 is missing");
+      }
+
+      const uncovered = await tx`
+        select count(*)::int as count
+        from eval_runs r
+        left join public.eval_runs_backfill_20261105 b on b.id = r.id
+        where r.status = 'running'
+          and r.finished_at is null
+          and r.started_at < ${cutoff}::timestamptz
+          and (b.id is null or b.status <> 'running'
+            or b.started_at is distinct from r.started_at or b.finished_at is not null)
+      `;
+      if (Number(uncovered[0]?.count ?? 0) > 0) {
+        throw new Error(
+          `pre-change backup does not cover ${uncovered[0].count} eligible eval_runs row(s)`,
+        );
+      }
+
       let n = 0;
       for (const r of rows) {
         const res = await tx`
           update eval_runs
              set status = 'done', finished_at = ${r.finished_at}
-           where id = ${r.id} and status = 'running'`;
+           where id = ${r.id}
+             and status = 'running'
+             and finished_at is null
+             and started_at = ${r.started_at}
+             and started_at < ${cutoff}::timestamptz`;
         n += res.count;
       }
       return n;
